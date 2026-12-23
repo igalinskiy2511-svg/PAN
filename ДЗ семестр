@@ -1,0 +1,267 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <string>
+#include <vector>
+using namespace std;
+
+const double PI = 3.14159265358979, G = 9.80665, RAD = PI / 180;
+const double MASS0 = 13900, S = 70;      // взлетная масса, кг; площадь крыла, м2
+const int    ENGINES = 3;                // АИ-25
+const double H0 = 300,  V0 = 250;        // начальная точка (м, км/ч)
+const double HK = 4000, VK = 650;        // конечная точка
+const double DH = 50,   DV = 5;          // шаг сетки
+const double HMAX = 7500, VMAX = 750;    // границы сетки
+const double STEP_H = 400, STEP_V = 40;  // наибольший переход за один шаг, м и км/ч
+const double CY_MAX = 1.0;               // допустимый Cy
+const double TH_UP = 15, TH_DOWN = -10;  // ограничения на угол наклона траектории, град
+
+// ---------- линейная интерполяция по таблице (за краями - крайнее значение) ----------
+double interp(const vector<double>& x, const vector<double>& y, double a) {
+    if (a <= x.front()) return y.front();
+    if (a >= x.back())  return y.back();
+    size_t i = 1;
+    while (x[i] < a) i++;
+    return y[i-1] + (y[i] - y[i-1]) * (a - x[i-1]) / (x[i] - x[i-1]);
+}
+
+// ---------- стандартная атмосфера ГОСТ 4401-81 (таблица из методички) ----------
+const vector<double> hT   = {0, 500, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000};
+const vector<double> rhoT = {1.22500, 1.16727, 1.11166, 1.00655, 0.909254,
+                             0.819347, 0.736429, 0.660111, 0.590018, 0.526783};
+const vector<double> aT   = {340.294, 338.370, 336.435, 332.532, 328.584,
+                             324.589, 320.545, 316.452, 312.306, 308.105};
+double density(double H) { return interp(hT, rhoT, H); }
+double sound(double H)   { return interp(hT, aT, H); }
+
+// ---------- аэродинамика ----------
+// Рис.22: a0 = 0.5 град; dCy/da = 0.0855 (M=0.2) и 0.105 (M=0.5) 1/град
+const double ALPHA0 = 0.5;
+double cyAlpha(double M) { return interp({0.2, 0.5}, {0.0855, 0.105}, M); }
+
+// Рис.24: поляры, точки Cx при Cy = 0; 0.2; 0.4; 0.6
+const vector<double> machT = {0.2, 0.4, 0.6, 0.7, 0.75};
+const double cyT[4] = {0.0, 0.2, 0.4, 0.6};
+const double cxT[5][4] = {
+    {0.0243, 0.0250, 0.0299, 0.0396},
+    {0.0258, 0.0264, 0.0308, 0.0410},
+    {0.0280, 0.0274, 0.0326, 0.0447},
+    {0.0313, 0.0307, 0.0392, 0.0610},
+    {0.0338, 0.0367, 0.0490, 0.0840}};   // последняя точка экстраполирована
+vector<double> cx0T, kT;                 // аппроксимация Cx = Cx0(M) + K(M)*Cy^2
+
+void fitPolars() {                       // МНК по переменной z = Cy^2
+    for (int m = 0; m < 5; m++) {
+        double sz = 0, sy = 0, szz = 0, szy = 0;
+        for (int i = 0; i < 4; i++) {
+            double z = cyT[i] * cyT[i];
+            sz += z; sy += cxT[m][i]; szz += z * z; szy += z * cxT[m][i];
+        }
+        double k = (4 * szy - sz * sy) / (4 * szz - sz * sz);
+        kT.push_back(k);
+        cx0T.push_back((sy - k * sz) / 4);
+        printf("M=%.2f:  Cx = %.4f + %.4f*Cy^2\n", machT[m], cx0T[m], k);
+    }
+}
+double cxAero(double M, double cy) {
+    return interp(machT, cx0T, M) + interp(machT, kT, M) * cy * cy;
+}
+
+// ---------- двигатель АИ-25, номинальный режим ----------
+// Рис.26: относительное изменение тяги по приборной скорости
+double kSpeed(double Vi) { return interp({0, 200, 400, 550}, {1.00, 0.83, 0.70, 0.65}, Vi); }
+
+double thrustKgf(double H, double V) {   // тяга всех двигателей, кгс
+    double sigma = density(H) / rhoT[0];
+    // показатель n подобран по таблице: R(0;0)=1110 кгс, R(6000 м; 550 км/ч)=530 кгс
+    static const double sig6 = density(6000) / rhoT[0];
+    static const double n = log(530.0 / 1110.0 / kSpeed(550 * sqrt(sig6))) / log(sig6);
+    return ENGINES * 1110.0 * kSpeed(V * 3.6 * sqrt(sigma)) * pow(sigma, n);
+}
+double sfc(double H, double V) {         // Cr, кг/(кгс*ч): 0.560 при M=0, 0.781 при (6000; 550)
+    double M6 = 550 / 3.6 / sound(6000);
+    return 0.560 + (0.781 - 0.560) / M6 * V / sound(H);
+}
+
+// ---------- полетная область Як-40 (стр.21) ----------
+bool insideEnvelope(double H, double Vkmh) {
+    double vmin = interp({0, 4000, 6000, 7000, 7500}, {200, 250, 300, 370, 480}, H);
+    double vmax = interp({0, 2000, 4000, 5000, 6000, 7000, 7500}, {630, 740, 815, 840, 850, 800, 650}, H);
+    return Vkmh >= vmin - 1e-6 && Vkmh <= vmax + 1e-6;
+}
+
+// ---------- расчет одного элементарного участка ----------
+struct Step { bool ok; double dt, fuel, dL, alpha, theta, cy; };
+
+Step segment(double H1, double V1, double H2, double V2, double mass) {
+    Step s = {false, 0, 0, 0, 0, 0, 0};
+    double H = 0.5 * (H1 + H2), V = 0.5 * (V1 + V2);       // средние значения, V в м/с
+    double dE = (H2 - H1) + (V2 * V2 - V1 * V1) / (2 * G); // прирост энергетической высоты
+    if (fabs(dE) < 1) return s;
+    double M = V / sound(H), qS = 0.5 * density(H) * V * V * S;
+    double P = thrustKgf(H, V) * G;                        // Н
+    double theta = 0, alpha = 0, cy = 0, excess = 0, dt = 0;
+    for (int it = 0; it < 30; it++) {                      // итерации: alpha и theta связаны
+        // mV*dtheta/dt = 0 (квазиустановившийся полет): P*sin(a) + Y = m*g*cos(theta)
+        for (int k = 0; k < 3; k++) {
+            cy = (mass * G * cos(theta) - P * sin(alpha * RAD)) / qS;
+            alpha = ALPHA0 + cy / cyAlpha(M);
+        }
+        excess = P * cos(alpha * RAD) - cxAero(M, cy) * qS;
+        // разгон энергии возможен при избытке тяги, потеря - при ее недостатке (снижение)
+        if (excess * dE <= 0) return s;
+        dt = dE * G * mass / (excess * V);                 // из уравнения энергии
+        double sn = (H2 - H1) / (V * dt);
+        if (fabs(sn) >= 1) return s;
+        bool done = fabs(asin(sn) - theta) < 1e-6;
+        theta = asin(sn);
+        if (done) break;
+    }
+    if (cy > CY_MAX || theta / RAD > TH_UP || theta / RAD < TH_DOWN) return s;
+    s = {true, dt, sfc(H, V) * P / G * dt / 3600, V * cos(theta) * dt, alpha, theta / RAD, cy};
+    return s;
+}
+
+// ---------- динамическое программирование ----------
+struct Node {
+    double H, V;                          // м, км/ч
+    double J = 1e18, t = 0, fuel = 0, L = 0, alpha = 0, theta = 0, cy = 0;
+    int prev = -1;
+};
+
+vector<Node> solve(bool minTime) {
+    int nh = int((HMAX - H0) / DH) + 1, nv = int((VMAX - V0) / DV) + 1;
+    vector<Node> g(nh * nv);
+    for (int i = 0; i < nh; i++)
+        for (int j = 0; j < nv; j++) {
+            g[i*nv + j].H = H0 + i * DH;
+            g[i*nv + j].V = V0 + j * DV;
+        }
+    g[0].J = 0;
+    int mi = int(STEP_H / DH), mj = int(STEP_V / DV);
+
+    // Уравнение Беллмана J(B) = min[ J(A) + c(A,B) ].
+    // Энергетическая высота может и расти, и убывать (участки со снижением), поэтому
+    // порядок узлов заранее неизвестен: повторяем проходы по сетке, пока J не перестанет меняться.
+    vector<char> fresh(nh * nv, 0);                        // узлы, у которых изменилось J
+    fresh[0] = 1;
+    bool changed = true;
+    int sweeps = 0;
+    while (changed) {
+        changed = false; sweeps++;
+        for (int n = 0; n < nh * nv; n++) {
+            if (!fresh[n]) continue;                       // из этого узла все уже проверено
+            fresh[n] = 0;
+            int i = n / nv, j = n % nv;
+            for (int di = -mi; di <= mi; di++)             // управление: шаг по H и по V
+                for (int dj = 0; dj <= mj; dj++) {             // торможение не рассматриваем
+                    int i2 = i + di, j2 = j + dj;
+                    if ((!di && !dj) || i2 < 0 || i2 >= nh || j2 < 0 || j2 >= nv) continue;
+                    Node& to = g[i2*nv + j2];
+                    if (!insideEnvelope(to.H, to.V)) continue;
+                    Step s = segment(g[n].H, g[n].V / 3.6, to.H, to.V / 3.6, MASS0 - g[n].fuel);
+                    if (!s.ok) continue;
+                    double J = g[n].J + (minTime ? s.dt : s.fuel);
+                    if (J < to.J - 1e-6) {
+                        to.J = J; to.prev = n; changed = true; fresh[i2*nv + j2] = 1;
+                        to.t = g[n].t + s.dt; to.fuel = g[n].fuel + s.fuel; to.L = g[n].L + s.dL;
+                        to.alpha = s.alpha; to.theta = s.theta; to.cy = s.cy;
+                    }
+                }
+        }
+    }
+    printf("ДП сошлось за %d проходов\n", sweeps);
+    int end = int(lround((HK - H0) / DH)) * nv + int(lround((VK - V0) / DV));
+    vector<Node> path;
+    if (g[end].prev < 0) return path;
+    for (int n = end; n >= 0; n = g[n].prev) path.push_back(g[n]);
+    reverse(path.begin(), path.end());
+    path[0].alpha = path[1].alpha; path[0].theta = path[1].theta; path[0].cy = path[1].cy;
+    return path;
+}
+
+// ---------- построение графика в SVG ----------
+struct Curve { vector<double> x, y; string color, name; };
+
+void plot(const string& file, const string& title, const string& xl, const string& yl,
+          const vector<Curve>& curves) {
+    double x0 = 1e18, x1 = -1e18, y0 = 1e18, y1 = -1e18;
+    for (auto& c : curves)
+        for (size_t i = 0; i < c.x.size(); i++) {
+            x0 = min(x0, c.x[i]); x1 = max(x1, c.x[i]);
+            y0 = min(y0, c.y[i]); y1 = max(y1, c.y[i]);
+        }
+    double pad = 0.05 * (y1 - y0 + 1e-9); y0 -= pad; y1 += pad;
+    auto X = [&](double v) { return 90 + (v - x0) / (x1 - x0) * 670; };
+    auto Y = [&](double v) { return 450 - (v - y0) / (y1 - y0) * 400; };
+    ofstream f(file);
+    f << "<svg xmlns='http://www.w3.org/2000/svg' width='800' height='520' font-family='DejaVu Sans' font-size='13'>\n"
+      << "<rect width='800' height='520' fill='white'/>\n"
+      << "<text x='400' y='28' text-anchor='middle' font-size='16'>" << title << "</text>\n";
+    for (int k = 0; k <= 5; k++) {
+        double xv = x0 + (x1 - x0) * k / 5, yv = y0 + (y1 - y0) * k / 5;
+        char a[32], b[32];
+        snprintf(a, 32, "%.0f", xv);
+        snprintf(b, 32, y1 - y0 > 50 ? "%.0f" : "%.1f", yv);
+        f << "<line x1='" << X(xv) << "' y1='50' x2='" << X(xv) << "' y2='450' stroke='#ddd'/>\n"
+          << "<line x1='90' y1='" << Y(yv) << "' x2='760' y2='" << Y(yv) << "' stroke='#ddd'/>\n"
+          << "<text x='" << X(xv) << "' y='470' text-anchor='middle'>" << a << "</text>\n"
+          << "<text x='82' y='" << Y(yv) + 4 << "' text-anchor='end'>" << b << "</text>\n";
+    }
+    f << "<rect x='90' y='50' width='670' height='400' fill='none' stroke='black'/>\n"
+      << "<text x='425' y='500' text-anchor='middle'>" << xl << "</text>\n"
+      << "<text transform='translate(25,250) rotate(-90)' text-anchor='middle'>" << yl << "</text>\n";
+    int row = 0;
+    for (auto& c : curves) {
+        f << "<polyline fill='none' stroke-width='2' stroke='" << c.color << "' points='";
+        for (size_t i = 0; i < c.x.size(); i++) f << X(c.x[i]) << "," << Y(c.y[i]) << " ";
+        f << "'" << (row ? " stroke-dasharray='8,6'" : "") << "/>\n<text x='" << 100 + 300 * row << "' y='45' fill='"
+          << c.color << "'>" << c.name << (row ? " (штрих)" : "") << "</text>\n";
+        row++;
+    }
+    f << "</svg>\n";
+}
+
+int main() {
+    fitPolars();
+    vector<Node> pt = solve(true), pf = solve(false);
+    if (pt.empty() || pf.empty()) { puts("Конечная точка недостижима"); return 1; }
+
+    const char* names[2] = {"table_time.csv", "table_fuel.csv"};
+    vector<Node>* paths[2] = {&pt, &pf};
+    for (int k = 0; k < 2; k++) {
+        ofstream f(names[k]);
+        f << "N;H_m;V_kmh;t_s;L_km;fuel_kg;alpha_deg;theta_deg;Cy\n";
+        for (size_t i = 0; i < paths[k]->size(); i++) {
+            Node& p = (*paths[k])[i];
+            f << i << ';' << p.H << ';' << p.V << ';' << p.t << ';' << p.L / 1000 << ';'
+              << p.fuel << ';' << p.alpha << ';' << p.theta << ';' << p.cy << '\n';
+        }
+        Node& e = paths[k]->back();
+        double hmax = 0, amax = 0;
+        for (auto& p : *paths[k]) { hmax = max(hmax, p.H); amax = max(amax, p.alpha); }
+        printf("\n%s: t = %.1f с, топливо = %.1f кг, L = %.2f км, Hmax = %.0f м, alpha_max = %.1f, шагов %zu\n",
+               k ? "МИН. ТОПЛИВА" : "МИН. ВРЕМЕНИ", e.t, e.fuel, e.L / 1000, hmax, amax, paths[k]->size() - 1);
+    }
+
+    auto curve = [](const vector<Node>& p, double (*fx)(const Node&), double (*fy)(const Node&),
+                    string color, string name) {
+        Curve c; c.color = color; c.name = name;
+        for (auto& n : p) { c.x.push_back(fx(n)); c.y.push_back(fy(n)); }
+        return c;
+    };
+    auto V = [](const Node& n) { return n.V; };
+    auto H = [](const Node& n) { return n.H; };
+    auto L = [](const Node& n) { return n.L / 1000; };
+    auto A = [](const Node& n) { return n.alpha; };
+    auto F = [](const Node& n) { return n.fuel; };
+    auto both = [&](double (*fx)(const Node&), double (*fy)(const Node&)) {
+        return vector<Curve>{curve(pt, fx, fy, "#1f5fbf", "минимум времени"),
+                             curve(pf, fx, fy, "#d9480f", "минимум топлива")};
+    };
+    plot("fig1_VH.svg",    "Программная траектория H(V)", "V, км/ч", "H, м",     both(V, H));
+    plot("fig2_alpha.svg", "Угол атаки от дальности",     "L, км",   "alpha, град", both(L, A));
+    plot("fig3_H.svg",     "Высота от дальности",         "L, км",   "H, м",     both(L, H));
+    plot("fig4_fuel.svg",  "Расход топлива от дальности", "L, км",   "m топл, кг", both(L, F));
+}
